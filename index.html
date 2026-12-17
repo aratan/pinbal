@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Pinball</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b0e1a;display:flex;align-items:center;justify-content:center}
+  canvas{background:#101426;box-shadow:0 0 40px #000;border-radius:8px}
+</style>
+</head>
+<body>
+<canvas id="game" width="420" height="700"></canvas>
+<script>
+"use strict";
+// ---------- nivel ----------
+const canvas=document.getElementById("game"),ctx=canvas.getContext("2d");
+const W=canvas.width,H=canvas.height,R=9,G=900,MAXV=1400;
+const walls=[
+  [20,20,400,20],      // techo
+  [20,20,20,520],      // pared izquierda
+  [400,20,400,660],    // pared derecha exterior
+  [368,150,368,645],   // pared interior del carril de lanzamiento
+  [340,25,400,70],     // deflector superior
+  [20,520,125,585],    // rampa izquierda
+  [368,520,295,585],   // rampa derecha
+  [368,645,400,645],   // suelo del carril
+];
+const bumpers=[{x:140,y:180,r:22},{x:280,y:150,r:22},{x:210,y:285,r:22}];
+// ---------- palancas (flippers) ----------
+const flippers=[
+  {px:130,py:585,len:60,rest:0.60,up:-0.60,ang:0.60,av:0,pressed:false},
+  {px:290,py:585,len:60,rest:Math.PI-0.60,up:Math.PI+0.60,ang:Math.PI-0.60,av:0,pressed:false},
+];
+// ---------- estado ----------
+const ball={x:384,y:618,vx:0,vy:0};
+let state="ready"; // ready | play | over
+let score=0,lives=3,power=0;
+let high=0;try{high=+localStorage.getItem("pinball.high")||0}catch(e){}
+let msg="",msgT=0;
+// ---------- sonido ----------
+let AC=null;
+function beep(f,d){try{if(!AC)return;const o=AC.createOscillator(),g=AC.createGain();
+  o.type="square";o.frequency.value=f;g.gain.value=0.04;
+  o.connect(g);g.connect(AC.destination);o.start();o.stop(AC.currentTime+d);}catch(e){}}
+// ---------- colisiones ----------
+function collideSeg(x1,y1,x2,y2){
+  const dx=x2-x1,dy=y2-y1;
+  let t=((ball.x-x1)*dx+(ball.y-y1)*dy)/(dx*dx+dy*dy);
+  t=Math.max(0,Math.min(1,t));
+  const px=x1+t*dx,py=y1+t*dy;
+  let nx=ball.x-px,ny=ball.y-py;
+  const d=Math.hypot(nx,ny);
+  if(d<=0||d>=R)return false;
+  nx/=d;ny/=d;
+  ball.x=px+nx*(R+0.5);ball.y=py+ny*(R+0.5);
+  const vn=ball.vx*nx+ball.vy*ny;
+  if(vn<0){
+    const e=0.55;
+    ball.vx-=(1+e)*vn*nx;ball.vy-=(1+e)*vn*ny;
+    const tx=-ny,ty=nx,vt=ball.vx*tx+ball.vy*ty;
+    ball.vx-=0.03*vt*tx;ball.vy-=0.03*vt*ty;
+    if(Math.abs(vn)>250)beep(220,0.03);
+  }
+  return true;
+}
+function collideBumpers(now){
+  for(const b of bumpers){
+    let nx=ball.x-b.x,ny=ball.y-b.y;
+    const d=Math.hypot(nx,ny);
+    if(d<=0||d>=R+b.r)continue;
+    nx/=d;ny/=d;
+    ball.x=b.x+nx*(R+b.r+0.5);ball.y=b.y+ny*(R+b.r+0.5);
+    const vn=ball.vx*nx+ball.vy*ny;
+    if(vn<0){ball.vx-=2*vn*nx;ball.vy-=2*vn*ny;}
+    const sp=Math.hypot(ball.vx,ball.vy);
+    if(sp<520){ball.vx=nx*520;ball.vy=ny*520;}
+    if(!b.cool||now-b.cool>0.1){b.cool=now;score+=100;beep(660,0.06);msg="+100";msgT=now;}
+  }
+}
+function flipperTip(f){return{x:f.px+f.len*Math.cos(f.ang),y:f.py+f.len*Math.sin(f.ang)};}
+function stepFlippers(dt){
+  for(const f of flippers){
+    const target=f.pressed?f.up:f.rest;
+    const da=target-f.ang;
+    const spd=f.pressed?22:10;
+    const na=Math.abs(da)<=spd*dt?target:f.ang+Math.sign(da)*spd*dt;
+    f.av=(na-f.ang)/dt;
+    f.ang=na;
+  }
+}
+function collideFlippers(){
+  for(const f of flippers){
+    const tip=flipperTip(f);
+    const dx=tip.x-f.px,dy=tip.y-f.py;
+    let t=((ball.x-f.px)*dx+(ball.y-f.py)*dy)/(dx*dx+dy*dy);
+    t=Math.max(0,Math.min(1,t));
+    const qx=f.px+t*dx,qy=f.py+t*dy;
+    let nx=ball.x-qx,ny=ball.y-qy;
+    const d=Math.hypot(nx,ny),min=R+6;
+    if(d<=0||d>=min)continue;
+    nx/=d;ny/=d;
+    ball.x=qx+nx*(min+0.5);ball.y=qy+ny*(min+0.5);
+    const vqx=-f.av*(qy-f.py),vqy=f.av*(qx-f.px);
+    const rvx=ball.vx-vqx,rvy=ball.vy-vqy;
+    const vn=rvx*nx+rvy*ny;
+    if(vn<0){
+      const e=0.5;
+      ball.vx-=(1+e)*vn*nx;ball.vy-=(1+e)*vn*ny;
+      beep(300,0.03);
+    }
+  }
+}
+function step(h,now){
+  stepFlippers(h);
+  if(state==="ready"){
+    if(keys.space)power=Math.min(1,power+h*1.6);
+    ball.x=384;ball.y=618;ball.vx=0;ball.vy=0;
+    return;
+  }
+  if(state!=="play")return;
+  ball.vy+=G*h;
+  const sp=Math.hypot(ball.vx,ball.vy);
+  if(sp>MAXV){ball.vx*=MAXV/sp;ball.vy*=MAXV/sp;}
+  ball.x+=ball.vx*h;ball.y+=ball.vy*h;
+  for(const w of walls)collideSeg(w[0],w[1],w[2],w[3]);
+  collideBumpers(now);
+  collideFlippers();
+  if(ball.x>372&&ball.y>625&&ball.vy>0){state="ready";power=0;return;}
+  if(ball.y>H+20){
+    lives--;beep(150,0.25);
+    if(lives<=0){
+      state="over";
+      if(score>high){high=score;try{localStorage.setItem("pinball.high",high)}catch(e){}}
+    }else{state="ready";power=0;msg="BAL PERDIDO";msgT=now;}
+  }
+}
+// ---------- controles ----------
+const keys={space:false};
+function launch(){
+  if(state!=="ready")return;
+  state="play";
+  ball.vy=-(700+700*power);
+  ball.vx=0;power=0;
+  beep(440,0.08);
+}
+function reset(){
+  score=0;lives=3;power=0;msg="";state="ready";
+  ball.x=384;ball.y=618;ball.vx=0;ball.vy=0;
+}
+addEventListener("keydown",e=>{
+  if(!AC){try{AC=new (window.AudioContext||window.webkitAudioContext)()}catch(e2){}}
+  const c=e.code;
+  if(c==="ArrowLeft"||c==="KeyZ"){flippers[0].pressed=true;e.preventDefault();}
+  else if(c==="ArrowRight"||c==="Slash"){flippers[1].pressed=true;e.preventDefault();}
+  else if(c==="Space"){keys.space=true;e.preventDefault();}
+  else if((c==="Enter"||c==="NumpadEnter"||c==="KeyR")&&state==="over")reset();
+});
+addEventListener("keyup",e=>{
+  const c=e.code;
+  if(c==="ArrowLeft"||c==="KeyZ")flippers[0].pressed=false;
+  else if(c==="ArrowRight"||c==="Slash")flippers[1].pressed=false;
+  else if(c==="Space"){if(keys.space&&state==="ready")launch();keys.space=false;}
+});
+// ---------- dibujo ----------
+function render(now){
+  ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle="#4cc9f0";ctx.lineWidth=3;ctx.lineCap="round";
+  ctx.shadowColor="#4cc9f0";ctx.shadowBlur=8;
+  for(const w of walls){ctx.beginPath();ctx.moveTo(w[0],w[1]);ctx.lineTo(w[2],w[3]);ctx.stroke();}
+  for(const b of bumpers){
+    const hit=b.cool&&now-b.cool<0.12;
+    ctx.fillStyle=hit?"#f72585":"#3a0ca3";
+    ctx.beginPath();ctx.arc(b.x,b.y,b.r,0,7);ctx.fill();
+    ctx.strokeStyle="#f72585";ctx.stroke();
+  }
+  ctx.shadowBlur=0;
+  ctx.strokeStyle="#ffd60a";ctx.lineWidth=12;
+  for(const f of flippers){
+    const tip=flipperTip(f);
+    ctx.beginPath();ctx.moveTo(f.px,f.py);ctx.lineTo(tip.x,tip.y);ctx.stroke();
+  }
+  if(state==="ready"){
+    ctx.strokeStyle="#8d99ae";ctx.lineWidth=2;
+    const top=632+power*18;
+    for(let i=0;i<4;i++){ctx.beginPath();ctx.moveTo(376,top+i*6);ctx.lineTo(392,top+i*6+3);ctx.stroke();}
+  }
+  const g=ctx.createRadialGradient(ball.x-3,ball.y-3,2,ball.x,ball.y,R);
+  g.addColorStop(0,"#fff");g.addColorStop(1,"#adb5bd");
+  ctx.fillStyle=g;
+  ctx.beginPath();ctx.arc(ball.x,ball.y,R,0,7);ctx.fill();
+  ctx.fillStyle="rgba(0,0,0,0.55)";ctx.fillRect(24,28,190,48);ctx.fillRect(240,28,156,48);
+  ctx.fillStyle="#e0e1dd";ctx.font="14px monospace";
+  ctx.textAlign="left";
+  ctx.fillText("PUNTOS: "+score,34,48);
+  ctx.fillText("RECORD: "+high,34,66);
+  ctx.textAlign="right";
+  ctx.fillText("VIDAS: "+lives,386,48);
+  if(state==="ready")ctx.fillText("ESPACIO: lanzar",386,66);
+  ctx.textAlign="center";
+  if(state==="ready"){
+    ctx.fillStyle="#ffd60a";ctx.font="16px monospace";
+    ctx.fillText("PULSA ESPACIO (mantener = mas fuerza)",W/2,330);
+    ctx.fillStyle="#8d99ae";ctx.font="13px monospace";
+    ctx.fillText("flechas: palancas  ·  ENTER: reiniciar",W/2,356);
+  }
+  if(msg&&now-msgT<1.2){ctx.fillStyle="#f72585";ctx.font="18px monospace";ctx.fillText(msg,W/2,240);}
+  if(state==="over"){
+    ctx.fillStyle="rgba(0,0,0,0.75)";ctx.fillRect(0,0,W,H);
+    ctx.fillStyle="#e0e1dd";ctx.font="28px monospace";
+    ctx.fillText("FIN DEL JUEGO",W/2,300);
+    ctx.font="16px monospace";
+    ctx.fillText("Puntos: "+score,W/2,340);
+    ctx.fillText(score>=high?"NUEVO RECORD":"Record: "+high,W/2,370);
+    ctx.fillStyle="#ffd60a";
+    ctx.fillText("ENTER: jugar de nuevo",W/2,420);
+  }
+  ctx.textAlign="left";
+}
+// ---------- bucle principal ----------
+let last=performance.now(),acc=0;
+function frame(t){
+  acc+=Math.min((t-last)/1000,0.1);last=t;
+  const h=1/240;
+  while(acc>=h){step(h,t/1000);acc-=h;}
+  render(t/1000);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
